@@ -72,6 +72,18 @@ import {
   planCopilotSettings,
 } from "./copilot.ts"
 import {
+  ANTIGRAVITY_MCP_ENTRY,
+  antigravityConfigDir,
+  antigravityHooksPath,
+  antigravityHooksUndoLine,
+  antigravityManifestPath,
+  antigravityMcpPath,
+  antigravityPluginDir,
+  antigravityPluginManifest,
+  antigravitySkillPath,
+  planAntigravityHooks,
+} from "./antigravity.ts"
+import {
   cursorHome,
   cursorHookDir,
   cursorHooksPath,
@@ -90,7 +102,7 @@ import {
   devinSkillPath,
   planDevinConfig,
 } from "./devin.ts"
-import { HOOK_SCRIPT_FILES, HOSTED_MCP_URL, SKILL_FILE, mcpJsonUndoLine, planMcpJson } from "./mcp-json.ts"
+import { HOOK_SCRIPT_FILES, HOSTED_MCP_URL, SKILL_FILE, mcpJsonUndoLine, planMcpJson, type Json } from "./mcp-json.ts"
 import type { CodexHookTrustEntry, HostedRouting } from "./codex.ts"
 import {
   CODEX_HOOK_STATE_PATH,
@@ -983,10 +995,11 @@ function hostedMcpSurfaces(
   // Muse also reads the `mcp_servers` spelling (its editor renames it, but a file the
   // plan does not write keeps it), so that one counts too.
   const jsonUrl = (path: string, alsoSnake = false) => {
-    type Servers = { telem?: { url?: unknown } }
+    type Servers = { telem?: { url?: unknown; serverUrl?: unknown } }
     const file = safeJson(final(path)) as { mcpServers?: Servers; mcp_servers?: Servers } | null
     const servers = file && typeof file === "object" ? (file.mcpServers ?? (alsoSnake ? file.mcp_servers : undefined)) : undefined
-    const url = servers?.telem?.url
+    // `serverUrl` is Antigravity's name for it; no other host writes that key.
+    const url = servers?.telem?.url ?? servers?.telem?.serverUrl
     return typeof url === "string" ? url : null
   }
   const urlOf: Partial<Record<SurfaceId, () => string | null>> = {
@@ -996,6 +1009,7 @@ function hostedMcpSurfaces(
     vscode: () => jsonUrl(copilotMcpConfigPath(copilotHome(ports.env, home))),
     cursor: () => jsonUrl(editorAgentSpec(ports, "cursor", home).mcpPath),
     devin: () => jsonUrl(editorAgentSpec(ports, "devin", home).mcpPath),
+    antigravity: () => jsonUrl(editorAgentSpec(ports, "antigravity", home).mcpPath),
     "claude-code": () => mcp.claudeUrl ?? null,
   }
   return selected.filter((id) => {
@@ -1143,6 +1157,7 @@ async function planSurfaces(
         break
       case "cursor":
       case "devin":
+      case "antigravity":
         planEditorAgent(ports, plan, home, editorAgentSpec(ports, id, home), context.apiKey, context.autoRouting, context.mcp)
         break
       case "claude-skill":
@@ -1660,9 +1675,10 @@ async function planMuse(
   setOutcome(plan, "muse", "installed", changes.join("; "))
 }
 
-/** What differs between the Cursor and Devin surfaces; cursor.ts and devin.ts say why. */
+/** What differs between the Cursor, Devin and Antigravity surfaces; cursor.ts, devin.ts and
+ * antigravity.ts say why. */
 type EditorAgentSpec = {
-  id: "cursor" | "devin"
+  id: "cursor" | "devin" | "antigravity"
   /** The host's own directory, for the outcome line. */
   dir: string
   mcpPath: string
@@ -1676,9 +1692,36 @@ type EditorAgentSpec = {
   /** Where the hook scripts are copied (its `hooks/`), and where the skill goes. */
   hookDir: string
   skillPath: string
+  /** Files of our own beside those, made from the Claude Code plugin (Antigravity's plugin.json). */
+  ownFiles?: (sourceDir: string) => { path: string; contents: string | null }[]
+  /** Where the host's `mcpServers.telem` differs from the common shape (mcp-json.ts). */
+  mcpEntry?: { urlKey: string; entryExtra: Json }
 }
 
-function editorAgentSpec(ports: Ports, id: "cursor" | "devin", home: string): EditorAgentSpec {
+function editorAgentSpec(ports: Ports, id: "cursor" | "devin" | "antigravity", home: string): EditorAgentSpec {
+  if (id === "antigravity") {
+    const dir = antigravityConfigDir(home)
+    const pluginDir = antigravityPluginDir(dir)
+    const hookPath = antigravityHooksPath(pluginDir)
+    return {
+      id,
+      dir,
+      mcpPath: antigravityMcpPath(dir),
+      hookPath,
+      planHook: (source) => planAntigravityHooks(source),
+      hookUndo: (edit) => antigravityHooksUndoLine(edit, hookPath, pluginDir),
+      // The plugin folder holds everything: the scripts in its hooks/, the skill in its skills/.
+      hookDir: pluginDir,
+      skillPath: antigravitySkillPath(pluginDir),
+      ownFiles: (sourceDir) => [
+        {
+          path: antigravityManifestPath(pluginDir),
+          contents: antigravityPluginManifest(ports.readText(join(sourceDir, ".claude-plugin", "plugin.json"))),
+        },
+      ],
+      mcpEntry: ANTIGRAVITY_MCP_ENTRY,
+    }
+  }
   if (id === "cursor") {
     const dir = cursorHome(home)
     const hookDir = cursorHookDir(home)
@@ -1710,11 +1753,11 @@ function editorAgentSpec(ports: Ports, id: "cursor" | "devin", home: string): Ed
 }
 
 /**
- * The Cursor and Devin surfaces: the hosted server in the host's MCP file, the lineage hook
- * registered in the host's own hook file (never Claude Code's settings.json, which both hosts
- * also read), and the hook scripts and the Telem skill copied from the Claude Code plugin this
- * package ships. The MCP file is written even when the plugin is not found: the search works
- * without lineage.
+ * The Cursor, Devin and Antigravity surfaces: the hosted server in the host's MCP file, the
+ * lineage hook registered in the host's own hook file (never Claude Code's settings.json, which
+ * Cursor and Devin also read; Antigravity's is the hooks.json of a plugin folder of ours), and
+ * the hook scripts and the Telem skill copied from the Claude Code plugin this package ships.
+ * The MCP file is written even when the plugin is not found: the search works without lineage.
  */
 function planEditorAgent(
   ports: Ports,
@@ -1734,13 +1777,22 @@ function planEditorAgent(
           contents: ports.readText(join(sourceDir, ...relative.split("/"))),
         })),
         { path: spec.skillPath, contents: ports.readText(join(sourceDir, ...SKILL_FILE.split("/"))) },
+        ...(spec.ownFiles?.(sourceDir) ?? []),
       ]
     : null
   const hookFound = files !== null && files.every((file) => file.contents !== null)
 
   const mcpEdit = planMcpJson(
     ports.readText(spec.mcpPath),
-    { apiKey, autoRouting, mcpUrl: mcp.url, priorMcpUrl: mcp.prior, savedApiKey: mcp.savedApiKey, repointKeyed: mcp.repointKeyed },
+    {
+      apiKey,
+      autoRouting,
+      mcpUrl: mcp.url,
+      priorMcpUrl: mcp.prior,
+      savedApiKey: mcp.savedApiKey,
+      repointKeyed: mcp.repointKeyed,
+      ...spec.mcpEntry,
+    },
     spec.mcpPath,
   )
   if (mcpEdit.status === "unparseable") {
@@ -2905,7 +2957,7 @@ export function keyTargetFiles(
       why: `the Authorization header of mcpServers.telem in GitHub Copilot's mcp-config.json — ${authenticates}`,
     })
   }
-  // Cursor's and Devin's too: the MCP file is written whether or not the hook is found.
+  // Cursor's, Devin's and Antigravity's too: the MCP file is written whether or not the hook is found.
   if (selected.includes("cursor")) {
     files.push({
       path: cursorMcpPath(cursorHome(home)),
@@ -2916,6 +2968,12 @@ export function keyTargetFiles(
     files.push({
       path: devinMcpPath(devinConfigDir(ports.env, home, ports.platform)),
       why: `the Authorization header of mcpServers.telem in Devin's mcp_config.json — ${authenticates}`,
+    })
+  }
+  if (selected.includes("antigravity")) {
+    files.push({
+      path: antigravityMcpPath(antigravityConfigDir(home)),
+      why: `the Authorization header of mcpServers.telem in Antigravity's mcp_config.json — ${authenticates}`,
     })
   }
   if (selected.includes("claude-code") && claudePluginConfigApplies(ports, tools)) {

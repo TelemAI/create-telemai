@@ -27,6 +27,7 @@ export type SurfaceId =
   | "vscode"
   | "cursor"
   | "devin"
+  | "antigravity"
   | "claude-skill"
   | "mcp-json"
 
@@ -170,6 +171,17 @@ export const SURFACES: readonly Surface[] = [
     probe: null,
     hint: "Adds Telem search to Devin Desktop's Devin Local agent and the Devin CLI, and records its reasoning",
     // The hosted remote in ~/.config/devin/mcp_config.json; the lineage hook runs on node.
+    needsPython: false,
+  },
+  {
+    id: "antigravity",
+    label: "Google Antigravity",
+    group: "Agent hosts",
+    // Only the Antigravity CLI has a command (`agy`); the Antigravity app and the IDE put none on
+    // PATH, so a probe would miss real installs: offered always, never preselected.
+    probe: null,
+    hint: "Adds Telem search to the Antigravity CLI, app and IDE, and records its reasoning",
+    // The hosted remote in ~/.gemini/config/mcp_config.json; the plugin's lineage hook runs on node.
     needsPython: false,
   },
   {

@@ -81,6 +81,8 @@ OpenCode itself is a Bun binary.
 | `~/.config/devin/mcp_config.json` (`%APPDATA%\devin\` on Windows) | `mcpServers.telem` pointing at the hosted MCP (`url` and `headers`), with your key in its `Authorization` header | `0600` when it carries the key |
 | `~/.config/devin/config.json` (`%APPDATA%\devin\` on Windows) | a `hooks.PreToolUse` group that runs the telem lineage hook with `--harness devin` (a handler you added beside it stays) | `0644` |
 | `~/.telem/plugins/devin-telem/`, `~/.config/devin/skills/telem/` | the lineage hook with the two modules it imports, and the telem skill | `0644` |
+| `~/.gemini/config/mcp_config.json` | `mcpServers.telem` pointing at the hosted MCP (`serverUrl`, the key Antigravity's own `agy mcp add` writes, and `headers`), with your key in its `Authorization` header. A new entry also marks `telem_search` and `telem_fetch` as `eager` under `tools`, so the two tools are in the model's tool list from the start | `0600` when it carries the key |
+| `~/.gemini/config/plugins/telem/` | an Antigravity plugin: `plugin.json`, a `hooks.json` with one `PreToolUse` group that runs the telem lineage hook with `--harness antigravity`, the lineage hook with the two modules it imports (`hooks/`), and the telem skill (`skills/telem/`). Antigravity's own `config.json` is never written | `0644` |
 | `~/.grok/config.toml` (or `$GROK_HOME/config.toml`) | `[mcp_servers.telem]` pointing at the hosted MCP, with your key in its `headers` Authorization line; plus `disable_web_search = true` and a `[permission]` allow rule for the two Telem tools, each only if you consent | `0600` when it carries the key |
 | `~/.grok/hooks/telem.json`, `~/.grok/telem/`, `~/.grok/skills/telem/` | the Grok Build PreToolUse hook (its own file), the hook script with the two modules it imports, and the telem skill | `0644` |
 
@@ -88,7 +90,7 @@ OpenCode itself is a Bun binary.
 installer refuses to run a command, print an instruction, or emit a summary
 containing it.
 
-It is written to at most **five** files, all `0600` — which of them a given run
+It is written to at most **nine** files, all `0600` — which of them a given run
 touches depends on the surfaces you install:
 
 - `~/.telem/credentials.json` — always: the credential home every surface falls
@@ -115,6 +117,8 @@ touches depends on the surfaces you install:
 - `~/.cursor/mcp.json` — *only* if you install Cursor, and
   `~/.config/devin/mcp_config.json` — *only* if you install Devin Desktop: the same
   header, for the same reason.
+- `~/.gemini/config/mcp_config.json` — *only* if you install Google Antigravity: the
+  same header, for the same reason.
 
 The note before the key question says how many of these files your run writes,
 and the summary at the end names each one by its real path.
@@ -131,6 +135,7 @@ and the summary at the end names each one by its real path.
 | `vscode` | for VS Code's agent through GitHub Copilot (the Copilot and Local session targets) and Copilot CLI. `copilot`, its name in 0.1.28, still works: writes `mcpServers.telem` (the hosted MCP over `http`, with your key) into `~/.copilot/mcp-config.json`, copies the telem plugin (the Claude Code plugin's lineage hook and skill, with Copilot's own `plugin.json` and `hooks.json`) to `~/.telem/plugins/copilot-plugin-telem/`, and registers it in `~/.copilot/settings.json`. The hook sends lineage on each Telem call; Copilot keeps its model's reasoning encrypted, so no reasoning is sent. Re-runs update the key in place and replace the plugin files; a custom `url` is left alone. Needs no Copilot command; needs `node` for the hook. |
 | `cursor` | for Cursor's agent: writes `mcpServers.telem` (the hosted MCP, with your key) into `~/.cursor/mcp.json`, a `preToolUse` and an `afterAgentThought` handler into `~/.cursor/hooks.json`, and copies the lineage hook to `~/.telem/plugins/cursor-telem/` and the telem skill to `~/.cursor/skills/telem/`. Each Telem call carries lineage and the model's thinking since the turn began or since the previous Telem call. Not in `~/.claude/settings.json`, which Cursor also reads: Claude Code would run the hook too. Cursor's cloud agents ignore the hook's input change for hosted MCP tools, so their searches carry no lineage. Needs no Cursor command; needs `node` for the hook. |
 | `devin` | for Devin Desktop (formerly Windsurf) and its Devin Local agent, and the Devin CLI (one agent harness): writes `mcpServers.telem` (the hosted MCP, with your key) into `~/.config/devin/mcp_config.json`, a `hooks.PreToolUse` group into `~/.config/devin/config.json`, and copies the lineage hook to `~/.telem/plugins/devin-telem/` and the telem skill to `~/.config/devin/skills/telem/`. Each Telem call carries lineage and the model's thinking since the turn began or since the previous Telem call, read from Devin's own session file (`~/.local/share/devin/cli/sessions.db`, read-only; needs Node 22.13 or newer, else the call carries lineage only). Devin runs hooks only in a workspace that is not in Restricted Mode. Needs no Devin command; needs `node` for the hook. |
+| `antigravity` | for Google Antigravity: the Antigravity CLI (`agy`), the Antigravity app and the Antigravity IDE (one agent runtime, one config directory). Writes `mcpServers.telem` (the hosted MCP, with your key) into `~/.gemini/config/mcp_config.json`, and a plugin into `~/.gemini/config/plugins/telem/`: its manifest, a `PreToolUse` hook, the lineage hook and the telem skill. Antigravity loads the plugin with no other step. Each Telem call carries lineage and the model's thinking and visible text since the turn began or since the previous Telem call, read from Antigravity's own transcript of the conversation (read-only). The hook does not change who approves a Telem call: your Antigravity permission settings decide, and the first call asks unless a rule such as `mcp(telem/*)` allows it. A run with no terminal (`agy -p`) cannot ask, so it needs that rule. Re-runs update the key and the routing header in place and replace the plugin's files; a server you added with `agy mcp add telem …` at the hosted url gets the key and keeps its other settings. Needs no Antigravity command; needs `node` on the PATH Antigravity starts with, for the hook. |
 | `pi` | `pi install npm:@telemai/pi-telem` |
 | `openclaw` | `openclaw plugins install npm:@telemai/openclaw-plugin --force` (plus `--accept-capabilities` when that OpenClaw's `plugins install --help` lists it: 2026.10 refuses a non-interactive install without it, and older builds do not know the flag) + `openclaw config set tools.alsoAllow` (merged with whatever it already allows, because `config set` replaces the array). The wizard owns the version gate: openclaw below `2026.7.1` cannot load the plugin and is refused rather than "installed" into. It does **not** delegate to `telem-openclaw-setup` — that is a source-checkout dev tool (`npm ci` + `--link`), and the published tarball has no lockfile for `npm ci`. |
 | `hermes` | `hermes plugins install TelemAI/hermes-plugin --yes-deps --enable`: Hermes clones the plugin and installs `telem-sdk` into its own managed environment. On a re-run, when `~/.hermes/plugins/telem` (or `$HERMES_HOME/plugins/telem`) already exists, only `hermes plugins enable telem`. The key comes from `~/.telem/credentials.json`, like every surface. |
@@ -144,8 +149,8 @@ order: `uv tool install`, `pip3 install`, `pip install`, `python3 -m pip install
 If you decline — or if no Python package manager exists at all, in which case it
 offers to install `uv` itself (user-level, no sudo, and only with `--install-uv`
 non-interactively) and the skill finishes on a re-run — it prints the command as a
-manual step. `codex`, `claude-code`, `muse`, `vscode`, `cursor`, `devin` and `mcp-json` are **not** among them: all
-seven talk to the hosted MCP over https, so a run without the skill never offers
+manual step. `codex`, `claude-code`, `muse`, `vscode`, `cursor`, `devin`, `antigravity` and `mcp-json` are **not** among them: all
+eight talk to the hosted MCP over https, so a run without the skill never offers
 the Python install.
 
 ### Options you can set yourself
@@ -183,7 +188,7 @@ npx @telemai/create --base-url https://router.example.com --mcp-url https://mcp.
 ```
 
 Every surface that talks to the hosted MCP then points at it instead: Codex, Grok
-Build, Muse, VS Code, Cursor, Devin, the `mcp-json` snippet, and the Claude Code
+Build, Muse, VS Code, Cursor, Devin, Antigravity, the `mcp-json` snippet, and the Claude Code
 plugin (the installer's copy in `~/.telem/plugins/claude-plugin-telem` gets the url in
 its `.claude-plugin/plugin.json`; the copy is otherwise unchanged). Both urls are saved
 in `~/.telem/credentials.json` (`baseUrl`, and `mcpUrl` when it is not the hosted one),

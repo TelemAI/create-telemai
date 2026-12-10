@@ -350,7 +350,7 @@ pass --dry-run, and the machine is untouched. The commit is not atomic across
 files, though — if it fails part way it names the files that already landed.
 
 The API key never goes on a command line and is never printed. It is written to
-at most eight files, all 0600 — which of them depends on what you install:
+at most nine files, all 0600 — which of them depends on what you install:
   ~/.telem/credentials.json   always; every surface falls back to it
   ~/.codex/config.toml        with --client codex: the Authorization header of
                               [mcp_servers.telem], which the hosted Telem MCP
@@ -366,4 +366,6 @@ at most eight files, all 0600 — which of them depends on what you install:
                               agent and Copilot CLI
   ~/.cursor/mcp.json          with --client cursor: the same header, for Cursor
   ~/.config/devin/mcp_config.json  with --client devin: the same header, for
-                              Devin Desktop (formerly Windsurf) and the Devin CLI`
+                              Devin Desktop (formerly Windsurf) and the Devin CLI
+  ~/.gemini/config/mcp_config.json  with --client antigravity: the same header,
+                              for the Antigravity CLI, app and IDE`

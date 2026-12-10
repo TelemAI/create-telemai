@@ -74,8 +74,9 @@ const TELEM_TOOL = /telem_(search|fetch)$/;
 // The hosts this hook knows. Claude Code is the default (hooks/hooks.json passes no flag). The
 // others pass `--harness <name>` from a hook file the installer writes, and each name is also the
 // router's client name: `vscode` (VS Code's agent through GitHub Copilot's runtime, and Copilot
-// CLI; `copilot` is its 0.1.28 name and reads as `vscode`, see harnessArg), `cursor`, `devin`.
-const HARNESSES = new Set([HARNESS, "vscode", "cursor", "devin"]);
+// CLI; `copilot` is its 0.1.28 name and reads as `vscode`, see harnessArg), `cursor`, `devin`,
+// `antigravity` (Google Antigravity: the CLI `agy`, the Antigravity app and the Antigravity IDE).
+const HARNESSES = new Set([HARNESS, "vscode", "cursor", "devin", "antigravity"]);
 const HARNESS_ALIASES = { copilot: "vscode" };
 const WINDOW_NONE = "none";
 const STATE_FILENAME = "window.json";
@@ -371,6 +372,110 @@ export function adaptDevinPayload(payload, env = process.env) {
     out.cwd = env.DEVIN_PROJECT_DIR;
   }
   return out;
+}
+
+// Antigravity (the CLI `agy`, the Antigravity app and the Antigravity IDE: one agent runtime).
+// Its PreToolUse payload is camelCase: conversationId, rootConversationId, stepIdx,
+// transcriptPath, cwd, lastUserInput, and toolCall {id, name, args}. The shape was captured
+// from agy 1.5.28, and the tests run on those captures. A Telem tool arrives in one of two forms:
+//   - loaded up front ("eager"): name `mcp_<server>_<tool>`, args = the tool's arguments;
+//   - loaded on demand, Antigravity's default: name `call_mcp_tool`, args = {ServerName,
+//     ToolName, Arguments}, with the tool's arguments as the `Arguments` object.
+// Both are mapped onto the Claude names buildEnvelope reads:
+//   - session_id is rootConversationId. A subagent has a conversationId of its own; that one
+//     becomes agent_id, and buildEnvelope's subagent rule does the rest.
+//   - tool_use_id is toolCall.id.
+//   - prompt_id is the turn. The payload has no turn id, so it is the step index of the turn's
+//     user message, read from the transcript.
+// The transcript is read once, here, and only for a Telem tool, because the hook also runs
+// before every other on-demand MCP call. The same read gives the turn and the model's reasoning.
+export function adaptAntigravityPayload(payload) {
+  const out = { ...payload };
+  const call = payload.toolCall !== null && typeof payload.toolCall === "object" ? payload.toolCall : {};
+  const args = call.args !== null && typeof call.args === "object" && !Array.isArray(call.args) ? call.args : {};
+  const onDemand = call.name === "call_mcp_tool";
+  out.tool_name = String((onDemand ? args.ToolName : call.name) ?? "");
+  out.tool_input = onDemand ? args.Arguments : args;
+  out.antigravity_on_demand = onDemand;
+  if (!TELEM_TOOL.test(out.tool_name)) return out;
+  if ((typeof out.cwd !== "string" || !out.cwd) && Array.isArray(payload.workspacePaths) && typeof payload.workspacePaths[0] === "string") {
+    out.cwd = payload.workspacePaths[0];
+  }
+  const conversation = typeof payload.conversationId === "string" ? payload.conversationId : "";
+  const root = typeof payload.rootConversationId === "string" && payload.rootConversationId ? payload.rootConversationId : conversation;
+  out.session_id = root;
+  if (conversation && conversation !== root) out.agent_id = conversation;
+  if (typeof call.id === "string" && call.id) out.tool_use_id = call.id;
+  const read = readAntigravityTurn(payload.transcriptPath, payload.stepIdx);
+  // No user message on the transcript tail (a subagent's transcript has none, and a very long
+  // turn can push it off the tail): the turn is named from the user's text, which every payload
+  // of one turn carries; a subagent, which has none, is one turn.
+  const said = typeof payload.lastUserInput === "string" ? payload.lastUserInput : "";
+  out.prompt_id = read.turn ?? (said ? "u-" + createHash("sha256").update(said).digest("hex").slice(0, 16) : "0");
+  out.antigravity_history = read.history;
+  return out;
+}
+
+function isAntigravityTelemCall(call) {
+  if (call === null || typeof call !== "object") return false;
+  if (call.name === "call_mcp_tool") return TELEM_TOOL.test(String((call.args && call.args.ToolName) ?? ""));
+  return typeof call.name === "string" && /^mcp_/.test(call.name) && TELEM_TOOL.test(call.name);
+}
+
+// Antigravity's turn and reasoning, from the transcript its payload names (`transcriptPath`:
+// `transcript_full.jsonl`, one JSON step per line with a `step_index`). When PreToolUse fires,
+// the model step that asked for the call is already written (type PLANNER_RESPONSE, with the
+// model's `thinking`, its visible `content` and its `tool_calls`); the tool's own step is
+// `stepIdx`. Walk back from there:
+//   - the newest USER_INPUT step is the turn: its step index is the turn id;
+//   - the thinking and the visible text of the model steps since the turn began or since the
+//     previous Telem call (the Codex rule) are the reasoning.
+// Fail-open: a missing or unreadable transcript gives no turn and no history. Never throws.
+export function readAntigravityTurn(path, stepIdx) {
+  const none = { turn: undefined, history: [] };
+  try {
+    if (typeof path !== "string" || path === "") return none;
+    const lines = readTranscriptTail(path);
+    if (lines === null) return none;
+    const steps = [];
+    for (const line of lines) {
+      try {
+        const step = JSON.parse(line);
+        if (step !== null && typeof step === "object" && Number.isInteger(step.step_index)) {
+          if (!Number.isInteger(stepIdx) || step.step_index < stepIdx) steps.push(step);
+        }
+      } catch {
+        /* skip a record we cannot parse */
+      }
+    }
+    let turn;
+    let open = true; // still inside this call's own reasoning window
+    let asked = false; // the model step that asked for this call has been seen
+    const thinking = [];
+    const text = [];
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const step = steps[i];
+      if (step.type === "USER_INPUT") {
+        turn = String(step.step_index);
+        break;
+      }
+      if (!open || step.type !== "PLANNER_RESPONSE") continue;
+      const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+      if (asked && calls.some(isAntigravityTelemCall)) {
+        open = false;
+        continue;
+      }
+      asked = true;
+      if (typeof step.thinking === "string" && step.thinking.trim()) thinking.unshift(step.thinking.trim());
+      if (typeof step.content === "string" && step.content.trim()) text.unshift(step.content.trim());
+    }
+    const entry = { role: "assistant" };
+    if (thinking.length) entry.reasoning = thinking.join("\n\n").slice(0, HISTORY_TEXT_CAP);
+    if (text.length) entry.content = text.join("\n\n").slice(0, HISTORY_TEXT_CAP);
+    return { turn, history: entry.reasoning || entry.content ? [entry] : [] };
+  } catch {
+    return none;
+  }
 }
 
 // Read the transcript TAIL only — the last TAIL_BYTES bytes via a positioned fd read,
@@ -829,6 +934,16 @@ export function buildHookOutput(payload, windowId, history = [], options = undef
   // Cursor reads a flat updated_input (merged over the call's input) and never needs a
   // permission answer for it: none is sent, so the user's approval settings still apply.
   if (harness === "cursor") return { updated_input: { ...payload.tool_input, telem_bridge } };
+  // Antigravity merges `overwrite` into the call's arguments, top-level keys only. An eager
+  // tool takes the one new key; an on-demand call keeps its arguments under `Arguments`, so
+  // that whole object goes back with the key added. `decision` is not optional there: an answer
+  // without one refuses the call (agy 1.5.28). "ask" hands the call to the user's own permission
+  // rules, as if no hook ran: it runs where they allow it and asks where they do not. Antigravity
+  // parses this strictly, so no other key may be added.
+  if (harness === "antigravity") {
+    const overwrite = payload.antigravity_on_demand ? { Arguments: { ...payload.tool_input, telem_bridge } } : { telem_bridge };
+    return { decision: "ask", overwrite };
+  }
   return {
     hookSpecificOutput: {
       hookEventName: "PreToolUse",
@@ -843,6 +958,7 @@ export function buildDenyOutput(reason, harness = HARNESS) {
   // Cursor answers in its own flat shape; Devin documents a top-level decision.
   if (harness === "cursor") return { permission: "deny", user_message: reason, agent_message: reason };
   if (harness === "devin") return { decision: "block", reason };
+  if (harness === "antigravity") return { decision: "deny", reason };
   return {
     hookSpecificOutput: {
       hookEventName: "PreToolUse",
@@ -867,7 +983,10 @@ export function emit(payload, env = process.env, harness = HARNESS) {
     // that reads Claude-format hooks and ignores matchers (VS Code's Local agent harness
     // does) runs it before EVERY tool call, and the updatedInput below would then add
     // telem_bridge to that tool's input. So the tool is checked here too: any other tool,
-    // or a payload with no tool name, gets no output and runs unchanged.
+    // or a payload with no tool name, gets no output and runs unchanged. Antigravity names
+    // the tool inside `toolCall`, so its payload is mapped first; there, no output is the only
+    // answer that leaves another tool's call alone (an empty object refuses it).
+    if (harness === "antigravity") payload = adaptAntigravityPayload(payload);
     if (!TELEM_TOOL.test(String(payload.tool_name ?? ""))) return "";
     if (harness === "vscode") payload = adaptCopilotPayload(payload);
     else if (harness === "cursor") payload = adaptCursorPayload(payload);
@@ -895,6 +1014,7 @@ export function emit(payload, env = process.env, harness = HARNESS) {
     const windowId = readWindowId(payload.session_id);
     // Claude Code: the turn's visible text from its transcript. Cursor: the thoughts its
     // afterAgentThought hook recorded. Devin: the thinking in its session file (both above).
+    // Antigravity: the thinking and visible text in its transcript (adaptAntigravityPayload).
     // Copilot keeps its reasoning encrypted, and VS Code's Local agent passes a transcript_path to
     // its own chat log, which is not Claude Code's JSONL: those send none.
     let history = [];
@@ -905,7 +1025,7 @@ export function emit(payload, env = process.env, harness = HARNESS) {
           ? takeCursorThoughts(payload.session_id, payload.prompt_id)
           : readDevinReasoning(payload.session_id, payload.tool_use_id, devinSessionsDbPath(env, env.HOME || env.USERPROFILE || homedir()));
       if (reasoning) history = [{ role: "assistant", reasoning }];
-    }
+    } else if (harness === "antigravity") history = payload.antigravity_history ?? [];
     return told(buildHookOutput(payload, windowId, history, blocks.options, blocks.fetchOptions, harness));
   } catch {
     return "";

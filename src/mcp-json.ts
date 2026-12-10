@@ -1,6 +1,7 @@
 // The `mcpServers.telem` edit of an `mcp.json`-style file (`{ "mcpServers": { … } }`), for
-// the hosts that read the hosted Telem MCP from one: Cursor (`~/.cursor/mcp.json`) and Devin
-// (`~/.config/devin/mcp_config.json`). The Codex rules: a new entry gets the hosted url and the
+// the hosts that read the hosted Telem MCP from one: Cursor (`~/.cursor/mcp.json`), Devin
+// (`~/.config/devin/mcp_config.json`) and Google Antigravity (`~/.gemini/config/mcp_config.json`,
+// which names the url `serverUrl`). The Codex rules: a new entry gets the hosted url and the
 // key as a LITERAL `Authorization: Bearer <key>` header (so the file is a 0600 secret write); an
 // existing entry whose url is ours has its Authorization and routing headers brought in line
 // with this run, every other header kept; a custom url is never touched. The file is the host's:
@@ -49,6 +50,8 @@ export type McpJsonEdit =
       heldKeyUrl?: string
       /** The telem entry has no key to authenticate with; the run must say so. */
       keyless: boolean
+      /** The key the entry keeps its url under: `url`, or the host's own (`input.urlKey`). */
+      urlKey: string
     }
   | { status: "unparseable"; reason: string }
 
@@ -75,6 +78,11 @@ export function planMcpJson(
     savedApiKey?: string
     /** Repoint an entry that is ours only by its key (`entryOwnership`). */
     repointKeyed?: boolean
+    /** The key the host keeps the url under, when it is not `url` (Antigravity: `serverUrl`).
+     * An entry that has only `url` is read, and kept, under `url`. */
+    urlKey?: string
+    /** More keys for a NEW entry (Antigravity: `tools`). An entry already there keeps its own. */
+    entryExtra?: Json
   },
   path: string,
 ): McpJsonEdit {
@@ -89,32 +97,35 @@ export function planMcpJson(
   }
   const servers = { ...((out.mcpServers ?? {}) as Json) }
   const telem = servers.telem
+  // Where this entry keeps its url: the host's own key, or `url` when that is all it has.
+  const wantedKey = input.urlKey ?? "url"
+  const urlKey = isObj(telem) && typeof telem[wantedKey] !== "string" && typeof telem.url === "string" ? "url" : wantedKey
+  const telemUrl = isObj(telem) ? telem[urlKey] : undefined
   // The saved endpoint, and this entry's own url when it carries the saved key.
   const own = entryOwnership(
-    { url: isObj(telem) ? telem.url : undefined, bearer: isObj(telem) ? headersBearer(telem.headers) : null },
+    { url: telemUrl, bearer: isObj(telem) ? headersBearer(telem.headers) : null },
     { ...input, mcpUrl },
   )
   const prior = own.prior
   const heldKeyUrl = own.heldKeyUrl
-  const foreignUrl =
-    isObj(telem) && typeof telem.url === "string" && !isTelemMcpUrl(telem.url, mcpUrl, prior) ? telem.url : null
+  const foreignUrl = typeof telemUrl === "string" && !isTelemMcpUrl(telemUrl, mcpUrl, prior) ? telemUrl : null
   const wanted = headersFor(input.apiKey, input.autoRouting)
   const changes: string[] = []
   let addedServer = false
   let reconciled = false
   let repointedFrom: string | null = null
   if (telem === undefined) {
-    servers.telem = { url: mcpUrl, headers: wanted }
+    servers.telem = { [urlKey]: mcpUrl, headers: wanted, ...(input.entryExtra ?? {}) }
     out.mcpServers = servers
     addedServer = true
     changes.push(addServerChange(mcpUrl))
-  } else if (isObj(telem) && isTelemMcpUrl(telem.url, mcpUrl, prior)) {
+  } else if (isObj(telem) && isTelemMcpUrl(telemUrl, mcpUrl, prior)) {
     // Ours on another Telem endpoint (the hosted default, or the one an earlier run
     // saved): point it at this run's. Every other key of the entry stays.
     let entry: Json = telem
-    if (telem.url !== mcpUrl) {
-      repointedFrom = telem.url as string
-      entry = { ...telem, url: mcpUrl }
+    if (telemUrl !== mcpUrl) {
+      repointedFrom = telemUrl as string
+      entry = { ...telem, [urlKey]: mcpUrl }
       servers.telem = entry
       out.mcpServers = servers
       changes.push(`point the telem server at ${mcpUrl} (was ${repointedFrom})`)
@@ -139,7 +150,7 @@ export function planMcpJson(
   const finalTelem = (out.mcpServers as Json | undefined)?.telem
   const keyless =
     isObj(finalTelem) &&
-    isTelemMcpUrl(finalTelem.url, mcpUrl, prior) &&
+    isTelemMcpUrl(finalTelem[urlKey], mcpUrl, prior) &&
     !Object.keys(isObj(finalTelem.headers) ? finalTelem.headers : {}).some((name) => name.toLowerCase() === "authorization")
   if (!changes.length) {
     return { status: "unchanged", ...(foreignUrl !== null ? { foreignUrl } : {}), ...(heldKeyUrl !== null ? { heldKeyUrl } : {}) }
@@ -153,6 +164,7 @@ export function planMcpJson(
     reconciled,
     repointedFrom,
     keyless,
+    urlKey,
     ...(foreignUrl !== null ? { foreignUrl } : {}),
     ...(heldKeyUrl !== null ? { heldKeyUrl } : {}),
   }
@@ -160,19 +172,19 @@ export function planMcpJson(
 
 /** How to put the file back: one step per change this run made. */
 export function mcpJsonUndoLine(
-  edit: { created: boolean; addedServer: boolean; reconciled: boolean; repointedFrom?: string | null },
+  edit: { created: boolean; addedServer: boolean; reconciled: boolean; repointedFrom?: string | null; urlKey?: string },
   path: string,
 ): string {
   if (edit.created) return `rm ${path}`
   const steps: string[] = []
   if (edit.addedServer) steps.push("remove mcpServers.telem")
-  if (edit.repointedFrom) steps.push(`set mcpServers.telem.url back to ${edit.repointedFrom}`)
+  if (edit.repointedFrom) steps.push(`set mcpServers.telem.${edit.urlKey ?? "url"} back to ${edit.repointedFrom}`)
   if (edit.reconciled) steps.push("restore your previous headers in mcpServers.telem")
   return `in ${path}: ${steps.length ? steps.join("; ") : "undo the edits listed above"}`
 }
 
-/** The hook scripts the Cursor and Devin surfaces copy from the Claude Code plugin, relative
- * to its root: the lineage hook and the two modules it imports. */
+/** The hook scripts the Cursor, Devin and Antigravity surfaces copy from the Claude Code plugin,
+ * relative to its root: the lineage hook and the two modules it imports. */
 export const HOOK_SCRIPT_FILES = ["hooks/lineage.mjs", "hooks/telem-config.mjs", "hooks/v5hash.mjs"] as const
 /** The Telem skill, relative to the Claude Code plugin root. */
 export const SKILL_FILE = "skills/telem/SKILL.md"
